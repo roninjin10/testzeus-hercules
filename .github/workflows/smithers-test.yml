@@ -1,0 +1,83 @@
+name: Smithers Test
+
+# Run one Gherkin feature as durable Smithers nodes (planner → nav agent →
+# executor → assertion). On a red executor frame a maintainer can
+# `smithers fork <runId>` and `smithers replay` just the executor step
+# instead of rerunning all of `make test`. Manual + on-demand only;
+# the CI gate (`main-test.yml`) still owns the full sweep.
+
+on:
+  workflow_dispatch:
+    inputs:
+      feature:
+        description: "Path to the .feature file to run"
+        required: true
+        default: "tests/future_test_features/productSearch/productSearch.feature"
+      nav_agent:
+        description: "Hercules nav agent: browser | api | sec | sql"
+        required: true
+        default: "browser"
+      approve_sec:
+        description: "Auto-approve the SecNavAgent HumanTask gate (CI only)"
+        required: false
+        default: "false"
+
+env:
+  UV_VERSION: "0.4.29"
+
+jobs:
+  smithers_feature:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AGENTS_LLM_CONFIG_JSON: ${{ secrets.AGENTS_LLM_CONFIG_JSON }}
+      AGENTS_LLM_CONFIG_FILE_REF_KEY: ${{ vars.AGENTS_LLM_CONFIG_FILE_REF_KEY }}
+      AGENTS_LLM_CONFIG_FILE: ${{ vars.AGENTS_LLM_CONFIG_FILE }}
+      GEO_API_KEY: ${{ secrets.GEO_API_KEY }}
+      PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+      ENABLE_TELEMETRY: 0
+      AUTO_MODE: 1
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install UV ${{ env.UV_VERSION }}
+        run: pip install uv==${{ env.UV_VERSION }}
+
+      - name: Install project
+        run: make install-extra
+
+      - name: Install Smithers orchestrator
+        run: npm install -g smithers-orchestrator@latest
+
+      - name: Run feature via Smithers
+        run: |
+          smithers up .smithers/workflows/run-feature.tsx \
+            --input featurePath='${{ github.event.inputs.feature }}' \
+            --input navAgent='${{ github.event.inputs.nav_agent }}' \
+            --input approveSec=${{ github.event.inputs.approve_sec }} \
+            --detach
+          smithers ps --json > runs.json
+          RUN_ID=$(jq -r '.[0].runId' runs.json)
+          echo "RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+          smithers logs "$RUN_ID" --follow
+
+      - name: Upload Playwright trace + Smithers run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smithers-run-${{ env.RUN_ID }}
+          path: |
+            log_files/
+            tests/test_output.xml
+            .smithers/runs/${{ env.RUN_ID }}/
+          if-no-files-found: ignore
+
+      - name: Signal trace upload back to the workflow
+        if: always()
+        run: |
+          smithers signal "$RUN_ID" trace-uploaded \
+            --value '{"tracePath":"log_files/trace.zip","uploaded":true,"uploadUrl":"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}'
